@@ -1,0 +1,8 @@
+{
+  "name": "miximage-studio PRO",
+  "description": "Imported from GitHub: miximage-art-audio/miximage-studio",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
