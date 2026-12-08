@@ -1,4 +1,4 @@
-import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
+import { Muxer, StreamTarget } from 'mp4-muxer';
 
 export interface OfflineMp4Config {
   width: number;
@@ -16,9 +16,90 @@ export interface OfflineMp4Config {
   signal?: AbortSignal;
 }
 
+/**
+ * Random-access paged byte buffer for `mp4-muxer` `StreamTarget`.
+ * Supports both sequential streaming writes (avoiding giant contiguous ArrayBuffer
+ * reallocations on long 1080p60 videos) and backward seeks when `muxer.finalize()`
+ * patches the `mdat` box size header at the beginning of the file.
+ */
+export class PagedStreamBuffer {
+  private readonly pageSize: number;
+  private readonly pages: Uint8Array[] = [];
+  private totalLength = 0;
+
+  constructor(pageSize = 4 * 1024 * 1024) {
+    if (!Number.isInteger(pageSize) || pageSize <= 0) {
+      throw new RangeError('pageSize must be a positive integer');
+    }
+    this.pageSize = pageSize;
+  }
+
+  get byteLength(): number {
+    return this.totalLength;
+  }
+
+  write(data: Uint8Array, position: number): void {
+    if (position < 0 || !Number.isFinite(position)) {
+      throw new RangeError(`Invalid MP4 stream write position: ${position}`);
+    }
+    let srcOffset = 0;
+    let dstPos = position;
+    let remaining = data.byteLength;
+
+    while (remaining > 0) {
+      const pageIdx = Math.floor(dstPos / this.pageSize);
+      const pageOffset = dstPos % this.pageSize;
+      while (this.pages.length <= pageIdx) {
+        this.pages.push(new Uint8Array(this.pageSize));
+      }
+      const copyLen = Math.min(remaining, this.pageSize - pageOffset);
+      this.pages[pageIdx].set(data.subarray(srcOffset, srcOffset + copyLen), pageOffset);
+      srcOffset += copyLen;
+      dstPos += copyLen;
+      remaining -= copyLen;
+    }
+
+    if (position + data.byteLength > this.totalLength) {
+      this.totalLength = position + data.byteLength;
+    }
+  }
+
+  toBlobParts(): BlobPart[] {
+    const parts: BlobPart[] = [];
+    let remaining = this.totalLength;
+    for (let i = 0; i < this.pages.length && remaining > 0; i++) {
+      const page = this.pages[i];
+      if (remaining >= page.byteLength) {
+        parts.push(page as Uint8Array<ArrayBuffer>);
+        remaining -= page.byteLength;
+      } else {
+        parts.push(page.subarray(0, remaining) as Uint8Array<ArrayBuffer>);
+        remaining = 0;
+      }
+    }
+    return parts;
+  }
+
+  toBlob(mimeType = 'video/mp4'): Blob {
+    return new Blob(this.toBlobParts(), { type: mimeType });
+  }
+
+  toUint8Array(): Uint8Array {
+    const out = new Uint8Array(this.totalLength);
+    let offset = 0;
+    for (const part of this.toBlobParts()) {
+      const view = part as Uint8Array;
+      out.set(view, offset);
+      offset += view.byteLength;
+    }
+    return out;
+  }
+}
+
 interface SupportedCodecs {
   videoCodec: string;
   hardwareAcceleration: HardwareAcceleration;
+  latencyMode?: LatencyMode;
   audioCodec: 'aac' | 'opus';
   audioCodecString: string;
   audioSampleRate: number;
@@ -60,27 +141,34 @@ export async function probeWebCodecsMp4Support(
 
   let videoCodec: string | null = null;
   let hardwareAcceleration: HardwareAcceleration = 'no-preference';
+  let latencyMode: LatencyMode | undefined = 'realtime';
 
-  // Prefer hardware GPU H.264 encoder first for 5x-20x faster 1080p60 encoding,
-  // then fall back to browser default ('no-preference') if unavailable.
+  // Prefer hardware GPU H.264 encoder with latencyMode: 'realtime' first to prevent
+  // B-frame timestamp reordering and achieve fast 1080p60 encoding.
+  const latencyCandidates: Array<LatencyMode | undefined> = ['realtime', undefined];
   outer: for (const hwMode of hwModes) {
-    for (const candidate of H264_PROFILES) {
-      try {
-        const support = await VideoEncoder.isConfigSupported({
-          codec: candidate,
-          width,
-          height,
-          bitrate: videoBitrate,
-          framerate: fps,
-          hardwareAcceleration: hwMode,
-        });
-        if (support.supported) {
-          videoCodec = candidate;
-          hardwareAcceleration = hwMode;
-          break outer;
+    for (const latMode of latencyCandidates) {
+      for (const candidate of H264_PROFILES) {
+        try {
+          const cfg: VideoEncoderConfig = {
+            codec: candidate,
+            width,
+            height,
+            bitrate: videoBitrate,
+            framerate: fps,
+            hardwareAcceleration: hwMode,
+            ...(latMode ? { latencyMode: latMode } : {}),
+          };
+          const support = await VideoEncoder.isConfigSupported(cfg);
+          if (support.supported) {
+            videoCodec = candidate;
+            hardwareAcceleration = hwMode;
+            latencyMode = latMode;
+            break outer;
+          }
+        } catch {
+          // Try next H.264 profile
         }
-      } catch {
-        // Try next H.264 profile
       }
     }
   }
@@ -102,6 +190,7 @@ export async function probeWebCodecsMp4Support(
         return {
           videoCodec,
           hardwareAcceleration,
+          latencyMode,
           audioCodec: 'aac',
           audioCodecString: 'mp4a.40.2',
           audioSampleRate: sr,
@@ -125,6 +214,7 @@ export async function probeWebCodecsMp4Support(
         return {
           videoCodec,
           hardwareAcceleration,
+          latencyMode,
           audioCodec: 'opus',
           audioCodecString: 'opus',
           audioSampleRate: sr,
@@ -322,8 +412,17 @@ async function encodeWithSelectedCodecs(
     signal,
   } = config;
 
+  const pagedBuffer = new PagedStreamBuffer(4 * 1024 * 1024);
+  const target = new StreamTarget({
+    onData: (data, position) => {
+      pagedBuffer.write(data, position);
+    },
+    chunked: true,
+    chunkSize: 16 * 1024 * 1024,
+  });
+
   const muxer = new Muxer({
-    target: new ArrayBufferTarget(),
+    target,
     video: {
       codec: 'avc',
       width,
@@ -335,7 +434,8 @@ async function encodeWithSelectedCodecs(
       numberOfChannels: codecs.audioChannels,
       sampleRate: codecs.audioSampleRate,
     },
-    fastStart: 'in-memory',
+    // Stream media chunks directly into PagedStreamBuffer; finalize() patches mdat size in-place.
+    fastStart: false,
     firstTimestampBehavior: 'offset',
   });
 
@@ -343,7 +443,13 @@ async function encodeWithSelectedCodecs(
 
   const videoEncoder = new VideoEncoder({
     output: (chunk, meta) => {
-      muxer.addVideoChunk(chunk, meta);
+      if (encoderFailure) return;
+      try {
+        muxer.addVideoChunk(chunk, meta);
+      } catch (err) {
+        encoderFailure = err instanceof Error ? err : new Error(String(err));
+        videoWaiter.notify();
+      }
     },
     error: (err) => {
       encoderFailure = err instanceof Error ? err : new Error(String(err));
@@ -353,7 +459,13 @@ async function encodeWithSelectedCodecs(
 
   const audioEncoder = new AudioEncoder({
     output: (chunk, meta) => {
-      muxer.addAudioChunk(chunk, meta);
+      if (encoderFailure) return;
+      try {
+        muxer.addAudioChunk(chunk, meta);
+      } catch (err) {
+        encoderFailure = err instanceof Error ? err : new Error(String(err));
+        audioWaiter.notify();
+      }
     },
     error: (err) => {
       encoderFailure = err instanceof Error ? err : new Error(String(err));
@@ -374,6 +486,7 @@ async function encodeWithSelectedCodecs(
       bitrate: videoBitrate,
       framerate: fps,
       hardwareAcceleration: codecs.hardwareAcceleration,
+      ...(codecs.latencyMode ? { latencyMode: codecs.latencyMode } : {}),
     });
 
     audioEncoder.configure({
@@ -447,7 +560,8 @@ async function encodeWithSelectedCodecs(
       if (encoderFailure) throw encoderFailure;
 
       const sec = f / fps;
-      await drawFrameAt(sec);
+      const frameDraw = drawFrameAt(sec);
+      if (frameDraw) await frameDraw;
 
       const timestampUs = Math.round((f / fps) * 1_000_000);
       const nextTimestampUs = Math.round(((f + 1) / fps) * 1_000_000);
@@ -479,11 +593,15 @@ async function encodeWithSelectedCodecs(
 
     await Promise.all([videoEncoder.flush(), audioEncoder.flush()]);
     if (encoderFailure) throw encoderFailure;
+    if (signal?.aborted) throw new Error('RENDER_ABORTED');
+
+    onProgress(99, totalFrames, totalFrames);
+    await yieldToEventLoop();
 
     muxer.finalize();
     onProgress(100, totalFrames, totalFrames);
 
-    return new Blob([muxer.target.buffer], { type: 'video/mp4' });
+    return pagedBuffer.toBlob('video/mp4');
   } finally {
     try {
       videoEncoder.ondequeue = null;
