@@ -82,4 +82,44 @@ test('PagedStreamBuffer with chunked StreamTarget matches ArrayBufferTarget byte
   const referenceBytes = new Uint8Array(arrayTarget.buffer);
   assert.equal(streamedBytes.byteLength, referenceBytes.byteLength);
   assert.deepEqual(streamedBytes, referenceBytes);
+
+  // Calling clear() drops all pages and resets byteLength to 0
+  paged.clear();
+  assert.equal(paged.byteLength, 0);
+  assert.equal(paged.toBlobParts().length, 0);
+  assert.equal(paged.toUint8Array().byteLength, 0);
+});
+
+test('disposeRenderSurface resets all offscreen canvas dimensions to 0 and clears cached contexts', async () => {
+  const { disposeRenderSurface } = await import('./renderer');
+  const makeCanvas = (w: number, h: number) => ({ width: w, height: h }) as HTMLCanvasElement;
+  const surface = {
+    width: 1920,
+    height: 1080,
+    baseCanvas: makeCanvas(1920, 1080),
+    overlayCanvas: makeCanvas(1920, 1080),
+    glowCanvas: makeCanvas(240, 135),
+    workCanvas: makeCanvas(480, 270),
+    baseCtx: {} as CanvasRenderingContext2D,
+    overlayCtx: {} as CanvasRenderingContext2D,
+    glowCtx: {} as CanvasRenderingContext2D,
+    workCtx: {} as CanvasRenderingContext2D,
+    backdropGrad: {} as CanvasGradient,
+  };
+
+  disposeRenderSurface(surface);
+
+  assert.equal(surface.baseCanvas.width, 0);
+  assert.equal(surface.baseCanvas.height, 0);
+  assert.equal(surface.overlayCanvas.width, 0);
+  assert.equal(surface.overlayCanvas.height, 0);
+  assert.equal(surface.glowCanvas.width, 0);
+  assert.equal(surface.glowCanvas.height, 0);
+  assert.equal(surface.workCanvas.width, 0);
+  assert.equal(surface.workCanvas.height, 0);
+  assert.equal(surface.baseCtx, null);
+  assert.equal(surface.overlayCtx, null);
+  assert.equal(surface.glowCtx, null);
+  assert.equal(surface.workCtx, null);
+  assert.equal(surface.backdropGrad, null);
 });

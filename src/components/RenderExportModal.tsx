@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Download, Film, HardDrive, X } from 'lucide-react';
+import { Check, Download, Film, HardDrive, RotateCcw, X } from 'lucide-react';
 import { DspAnalysisResult, analyzeAudioSamples, sampleDspAtTime } from '../engine/dsp';
 import {
   DriveFileItem,
@@ -23,7 +23,9 @@ import {
   resolveAudioTrimRange,
 } from '../engine/presets';
 import {
+  RenderSurface,
   createRenderSurface,
+  disposeRenderSurface,
   renderStudioFrame,
   updateRenderSurfaceBase,
 } from '../engine/renderer';
@@ -134,6 +136,7 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
   } | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const renderedBlobRef = useRef<Blob | null>(null);
+  const videoUrlRef = useRef<string | null>(null);
 
   const webCodecsAvailable = isWebCodecsAvailable();
   const supportedFallbackFormat = getBrowserRecordingFormat();
@@ -166,6 +169,17 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
     }
   }, [isOpen, trimInfo.effectiveDuration]);
 
+  // Revoke any retained Object URL and drop blob references on unmount
+  useEffect(() => {
+    return () => {
+      if (videoUrlRef.current) {
+        URL.revokeObjectURL(videoUrlRef.current);
+        videoUrlRef.current = null;
+      }
+      renderedBlobRef.current = null;
+    };
+  }, []);
+
   if (!isOpen) return null;
 
   const baseSpec = ASPECT_RATIOS[ratio];
@@ -173,25 +187,35 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
   const outW = Math.floor((baseSpec.width * scale) / 2) * 2;
   const outH = Math.floor((baseSpec.height * scale) / 2) * 2;
 
+  const resetRenderState = (errorText: string | null = null) => {
+    if (videoUrlRef.current) {
+      URL.revokeObjectURL(videoUrlRef.current);
+      videoUrlRef.current = null;
+    }
+    setVideoUrl(null);
+    renderedBlobRef.current = null;
+    setVideoFormat(null);
+    setProgressPct(0);
+    setStatusText('');
+    setDriveSavedName(null);
+    setDriveSaveError(null);
+    setOverwriteCandidate(null);
+    if (errorText) {
+      setStatus('error');
+      setErrorMsg(errorText);
+    } else {
+      setStatus('idle');
+      setErrorMsg(null);
+    }
+  };
+
   const handleCancelRender = () => {
     abortControllerRef.current?.abort();
   };
 
   const handleClose = () => {
     if (status === 'rendering' || isSavingToDrive) return;
-    if (videoUrl) {
-      URL.revokeObjectURL(videoUrl);
-      setVideoUrl(null);
-    }
-    renderedBlobRef.current = null;
-    setVideoFormat(null);
-    setStatus('idle');
-    setProgressPct(0);
-    setStatusText('');
-    setErrorMsg(null);
-    setDriveSavedName(null);
-    setDriveSaveError(null);
-    setOverwriteCandidate(null);
+    resetRenderState();
     onClose();
   };
 
@@ -407,6 +431,7 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
           supportedFallbackFormat;
         return { blob: recordedBlob, format: actualFormat };
       } finally {
+        chunks.length = 0;
         signal.removeEventListener('abort', onAbort);
       }
     } finally {
@@ -450,18 +475,11 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
     let loopSampler: LoopBlobFrameSampler | null = null;
     let exportVideoEl: HTMLVideoElement | null = null;
     let extractedBlobs: Blob[] | null = null;
+    let surface: RenderSurface | null = null;
+    let renderCanvas: HTMLCanvasElement | null = null;
 
     try {
-      if (videoUrl) {
-        URL.revokeObjectURL(videoUrl);
-        setVideoUrl(null);
-      }
-      renderedBlobRef.current = null;
-      setDriveSavedName(null);
-      setDriveSaveError(null);
-      setOverwriteCandidate(null);
-      setVideoFormat(null);
-      setErrorMsg(null);
+      resetRenderState();
       setStatus('rendering');
       setProgressPct(0);
       setStatusText('กำลังเตรียมข้อมูลคลื่นความถี่เบสและตัวเข้ารหัส MP4...');
@@ -475,7 +493,6 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
         throw new Error('ไฟล์เสียงไม่มีความยาวที่ใช้เรนเดอร์ได้');
       }
 
-      let surface;
       let activeVideoDur = Math.max(0.1, videoDuration);
 
       if (mediaType === 'video' && videoSrc) {
@@ -483,6 +500,8 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
         blank.width = outW;
         blank.height = outH;
         surface = createRenderSurface(blank, outW, outH, fitMode);
+        blank.width = 0;
+        blank.height = 0;
 
         if (activeVideoDur <= 30) {
           setStatusText('กำลังเตรียมเฟรมวิดีโอลูปบนเครื่อง (0%)...');
@@ -516,7 +535,8 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
         surface = createRenderSurface(imageEl!, outW, outH, fitMode);
       }
 
-      const renderCanvas = document.createElement('canvas');
+      const activeSurface = surface;
+      renderCanvas = document.createElement('canvas');
       renderCanvas.width = outW;
       renderCanvas.height = outH;
       const renderCtx = renderCanvas.getContext('2d', { alpha: false });
@@ -536,12 +556,12 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
             const { idx, bitmap } = await loopSampler.getFrameAtVideoTime(videoTime);
             if (idx !== lastRenderedVideoIdx) {
               lastRenderedVideoIdx = idx;
-              updateRenderSurfaceBase(surface, bitmap, bitmap.width, bitmap.height, fitMode, true);
+              updateRenderSurfaceBase(activeSurface, bitmap, bitmap.width, bitmap.height, fitMode, true);
             }
           } else if (exportVideoEl) {
             await seekVideoToTime(exportVideoEl, videoTime, 2000, controller.signal);
             updateRenderSurfaceBase(
-              surface,
+              activeSurface,
               exportVideoEl,
               exportVideoEl.videoWidth || outW,
               exportVideoEl.videoHeight || outH,
@@ -557,7 +577,7 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
         const { bassVal, onsetFlux, exactFrame } = sampleDspAtTime(dsp, audioSec, specCol);
         renderStudioFrame(
           renderCtx,
-          surface,
+          activeSurface,
           specCol,
           bassVal,
           style,
@@ -627,6 +647,7 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
       }
 
       const url = URL.createObjectURL(outputBlob);
+      videoUrlRef.current = url;
       renderedBlobRef.current = outputBlob;
       setVideoUrl(url);
       setVideoFormat(outputFormat);
@@ -637,23 +658,31 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
       );
     } catch (err) {
       if (err instanceof Error && err.message === 'RENDER_ABORTED') {
-        setStatus('idle');
-        setProgressPct(0);
-        setStatusText('');
-        setErrorMsg(null);
+        resetRenderState();
       } else {
-        setStatus('error');
-        setErrorMsg(err instanceof Error ? err.message : 'เกิดข้อผิดพลาดระหว่างเรนเดอร์');
+        resetRenderState(
+          err instanceof Error ? err.message : 'เกิดข้อผิดพลาดระหว่างเรนเดอร์'
+        );
       }
     } finally {
+      disposeRenderSurface(surface);
+      surface = null;
+      if (renderCanvas) {
+        renderCanvas.width = 0;
+        renderCanvas.height = 0;
+        renderCanvas = null;
+      }
       loopSampler?.dispose();
+      loopSampler = null;
       if (extractedBlobs) {
         extractedBlobs.length = 0;
+        extractedBlobs = null;
       }
       if (exportVideoEl) {
         exportVideoEl.pause();
         exportVideoEl.removeAttribute('src');
         exportVideoEl.load();
+        exportVideoEl = null;
       }
       abortControllerRef.current = null;
     }
@@ -709,7 +738,7 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
                 : 'เบราว์เซอร์นี้ใช้โหมดสร้างวิดีโอในเครื่องโดยตรง (แนะนำใช้ Chrome/Edge เพื่อใช้ WebCodecs แบบเรนเดอร์ออฟไลน์)'}
           </div>
 
-          {status === 'idle' && (
+          {(status === 'idle' || status === 'error') && (
             <div className="flex flex-col gap-3">
               {/* Duration selection section */}
               <div className="flex flex-col gap-2">
@@ -991,12 +1020,15 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
           )}
 
           {status === 'error' && errorMsg && (
-            <p
+            <div
               role="alert"
-              className="text-xs font-medium text-rose-900 bg-rose-200/70 border border-rose-500/60 rounded-xl p-3"
+              className="text-xs font-medium text-rose-900 bg-rose-200/70 border border-rose-500/60 rounded-xl p-3 flex flex-col gap-1"
             >
-              {errorMsg}
-            </p>
+              <span>{errorMsg}</span>
+              <span className="text-[11px] text-rose-800/90">
+                ล้างแคชและรีเซ็ตสถานะกลับเป็น 0% แล้ว เพื่อไม่ให้กินหน่วยความจำเบราว์เซอร์
+              </span>
+            </div>
           )}
 
           <div className="flex items-center justify-between gap-3 pt-2 border-t border-slate-500/35">
@@ -1012,16 +1044,30 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
                   onClick={handleCancelRender}
                   className="px-4 py-2 rounded-xl border border-rose-700/60 bg-rose-200/80 hover:bg-rose-300/80 text-xs font-bold text-rose-950 transition-colors"
                 >
-                  ยกเลิก
+                  ยกเลิกและรีเซ็ตเป็น 0
                 </button>
               ) : (
-                <button
-                  type="button"
-                  onClick={handleClose}
-                  className="px-4 py-2 rounded-xl metal-btn-3d text-xs font-semibold transition-all"
-                >
-                  ปิด
-                </button>
+                <>
+                  {(status === 'error' || status === 'done') && (
+                    <button
+                      type="button"
+                      disabled={isSavingToDrive}
+                      onClick={() => resetRenderState()}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl metal-btn-3d text-xs font-semibold transition-all disabled:opacity-40"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>รีเซ็ตเป็น 0</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={isSavingToDrive}
+                    onClick={handleClose}
+                    className="px-4 py-2 rounded-xl metal-btn-3d text-xs font-semibold transition-all disabled:opacity-40"
+                  >
+                    ปิด
+                  </button>
+                </>
               )}
               {(status === 'idle' || status === 'error') && (
                 <button

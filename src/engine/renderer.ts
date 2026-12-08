@@ -217,6 +217,31 @@ export function createRenderSurface(
   return surface;
 }
 
+/**
+ * Releases offscreen Canvas backing stores immediately so failed, canceled, or finished
+ * renders do not retain GPU/RAM textures.
+ */
+export function disposeRenderSurface(surface: RenderSurface | null | undefined): void {
+  if (!surface) return;
+  const canvases = [
+    surface.baseCanvas,
+    surface.overlayCanvas,
+    surface.glowCanvas,
+    surface.workCanvas,
+  ];
+  for (const c of canvases) {
+    if (c) {
+      c.width = 0;
+      c.height = 0;
+    }
+  }
+  surface.baseCtx = null;
+  surface.overlayCtx = null;
+  surface.glowCtx = null;
+  surface.workCtx = null;
+  surface.backdropGrad = null;
+}
+
 function sampleSpec(specCol: Float32Array | number[], u: number): number {
   const n = specCol.length;
   if (n === 0) return 0;

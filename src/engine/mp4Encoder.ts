@@ -94,6 +94,11 @@ export class PagedStreamBuffer {
     }
     return out;
   }
+
+  clear(): void {
+    this.pages.length = 0;
+    this.totalLength = 0;
+  }
 }
 
 interface SupportedCodecs {
@@ -388,6 +393,7 @@ export async function exportVideoWithWebCodecs(
     if (!fallbackCodecs) {
       throw err;
     }
+    config.onProgress(0, 0, Math.max(1, Math.round(config.durationSec * fps)));
     return await encodeWithSelectedCodecs(config, fallbackCodecs);
   }
 }
@@ -603,6 +609,7 @@ async function encodeWithSelectedCodecs(
 
     return pagedBuffer.toBlob('video/mp4');
   } finally {
+    pagedBuffer.clear();
     try {
       videoEncoder.ondequeue = null;
       if (videoEncoder.state !== 'closed') videoEncoder.close();
