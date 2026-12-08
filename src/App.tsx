@@ -35,6 +35,7 @@ import { DEMO_ARTWORKS } from './engine/demoArtworks';
 import {
   RenderSurface,
   createRenderSurface,
+  disposeRenderSurface,
   renderStudioFrame,
   updateRenderSurfaceBase,
 } from './engine/renderer';
@@ -353,16 +354,20 @@ function StudioWorkspace() {
 
     if (mediaType === 'video') {
       if (loadedVideo) {
+        disposeRenderSurface(surfaceRef.current);
         const blank = document.createElement('canvas');
         blank.width = w;
         blank.height = h;
         const surf = createRenderSurface(blank, w, h, fitMode);
+        blank.width = 0;
+        blank.height = 0;
         updateRenderSurfaceBase(
           surf,
           loadedVideo,
           loadedVideo.videoWidth || w,
           loadedVideo.videoHeight || h,
-          fitMode
+          fitMode,
+          true
         );
         surfaceRef.current = surf;
       }
@@ -370,6 +375,7 @@ function StudioWorkspace() {
     }
 
     if (!loadedImage) return;
+    disposeRenderSurface(surfaceRef.current);
     surfaceRef.current = createRenderSurface(loadedImage, w, h, fitMode);
   }, [mediaType, loadedImage, loadedVideo, ratio, fitMode, activeTab]);
 
@@ -421,6 +427,8 @@ function StudioWorkspace() {
     return () => {
       stopAudioSource();
       clearPreviewVideoCache();
+      disposeRenderSurface(surfaceRef.current);
+      surfaceRef.current = null;
       if (customImgUrlRef.current) URL.revokeObjectURL(customImgUrlRef.current);
       if (customVideoUrlRef.current) URL.revokeObjectURL(customVideoUrlRef.current);
       if (audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
