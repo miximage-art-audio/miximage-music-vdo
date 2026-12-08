@@ -306,15 +306,19 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
         ...audioDestination.stream.getAudioTracks(),
       ]);
 
+      const fallbackVideoBitrate =
+        resolutionScale === '1080p'
+          ? (fps >= 60 ? 12_000_000 : 8_000_000)
+          : (fps >= 60 ? 7_500_000 : 5_000_000);
       const recorder = new MediaRecorder(recordingStream, {
         mimeType: supportedFallbackFormat.mimeType,
-        videoBitsPerSecond: resolutionScale === '1080p' ? 8_000_000 : 5_000_000,
+        videoBitsPerSecond: fallbackVideoBitrate,
         audioBitsPerSecond: 256_000,
       });
 
       const chunks: Blob[] = [];
       let recorderError: Error | null = null;
-      const frameIntervalMs = Math.max(15, Math.round(1000 / fps));
+      const frameIntervalMs = Math.max(10, Math.floor(1000 / fps));
 
       const stopAll = () => {
         if (frameTimerId !== null) {
@@ -482,11 +486,17 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
 
         if (activeVideoDur <= 30) {
           setStatusText('กำลังเตรียมเฟรมวิดีโอลูปบนเครื่อง (0%)...');
+          const maxNeededVideoDur = Math.min(activeVideoDur, durationSec * videoSpeed + 0.05);
+          const loopMaxDim =
+            fitMode === 'center'
+              ? Math.ceil(Math.max(outW * 0.68, outH * 0.6))
+              : Math.max(outW, outH);
           const cache = await extractVideoLoopFrames({
             videoUrl: videoSrc,
             fps,
-            maxDim: Math.max(outW, outH),
-            quality: 0.92,
+            maxDim: loopMaxDim,
+            maxDurationSec: maxNeededVideoDur,
+            quality: 0.86,
             signal: controller.signal,
             onProgress: (pct) => {
               setProgressPct(Math.round(pct * 0.15));
@@ -513,6 +523,7 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
       if (!renderCtx) throw new Error('สร้าง Canvas สำหรับเรนเดอร์ไม่สำเร็จ');
 
       const specCol = new Float32Array(64);
+      let lastRenderedVideoIdx = -1;
       const drawFrameAt = async (sec: number) => {
         if (mediaType === 'video') {
           const { videoTime } = mapTimelineToVideoTime(
@@ -522,16 +533,20 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
             videoSpeed
           );
           if (loopSampler) {
-            const bitmap = await loopSampler.getBitmapAtVideoTime(videoTime);
-            updateRenderSurfaceBase(surface, bitmap, bitmap.width, bitmap.height, fitMode);
+            const { idx, bitmap } = await loopSampler.getFrameAtVideoTime(videoTime);
+            if (idx !== lastRenderedVideoIdx) {
+              lastRenderedVideoIdx = idx;
+              updateRenderSurfaceBase(surface, bitmap, bitmap.width, bitmap.height, fitMode, true);
+            }
           } else if (exportVideoEl) {
-            await seekVideoToTime(exportVideoEl, videoTime);
+            await seekVideoToTime(exportVideoEl, videoTime, 2000, controller.signal);
             updateRenderSurfaceBase(
               surface,
               exportVideoEl,
               exportVideoEl.videoWidth || outW,
               exportVideoEl.videoHeight || outH,
-              fitMode
+              fitMode,
+              true
             );
           }
         }
@@ -556,7 +571,10 @@ export const RenderExportModal: React.FC<RenderExportModalProps> = ({
         );
       };
 
-      const videoBitrate = resolutionScale === '1080p' ? 8_000_000 : 5_000_000;
+      const videoBitrate =
+        resolutionScale === '1080p'
+          ? (fps >= 60 ? 12_000_000 : 8_000_000)
+          : (fps >= 60 ? 7_500_000 : 5_000_000);
       let outputBlob: Blob;
       let outputFormat: RecordingFormat;
 

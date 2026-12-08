@@ -25,7 +25,7 @@ import {
   rgbToHex,
 } from './presets';
 import { mapTimelineToVideoTime } from './videoLoop';
-import { renderStudioFrame } from './renderer';
+import { renderStudioFrame, updateRenderSurfaceBase } from './renderer';
 import {
   generateCloudRenderYaml,
   generateRenderEnginePy,
@@ -423,5 +423,76 @@ test('DEMO_ARTWORKS and STUDIO_LOGO_URL use relative paths for GitHub Pages subp
   assert.ok(DEMO_ARTWORKS.length >= 1);
   for (const art of DEMO_ARTWORKS) {
     assert.ok(art.src.startsWith('./'), `Expected relative artwork src, got ${art.src}`);
+  }
+});
+
+test('updateRenderSurfaceBase handles center, cover, and blur_pad for static images and 60fps video frames', () => {
+  let radialCalls = 0;
+  let filterValues: string[] = [];
+  const createMockCanvas = (w: number, h: number) => {
+    const ctx = {
+      save: () => {},
+      restore: () => {},
+      fillRect: () => {},
+      clearRect: () => {},
+      drawImage: () => {},
+      createRadialGradient: () => {
+        radialCalls++;
+        return { addColorStop: () => {} };
+      },
+      set filter(v: string) {
+        filterValues.push(v);
+      },
+      get filter() {
+        return filterValues[filterValues.length - 1] ?? 'none';
+      },
+      fillStyle: '#000',
+      imageSmoothingEnabled: true,
+      imageSmoothingQuality: 'high',
+    };
+    return {
+      width: w,
+      height: h,
+      getContext: () => ctx,
+    } as unknown as HTMLCanvasElement;
+  };
+
+  const surface = {
+    width: 1920,
+    height: 1080,
+    baseCanvas: createMockCanvas(1920, 1080),
+    overlayCanvas: createMockCanvas(1920, 1080),
+    glowCanvas: createMockCanvas(240, 135),
+    workCanvas: createMockCanvas(480, 270),
+    backdropGrad: null,
+  };
+  const mockSrc = {} as CanvasImageSource;
+
+  for (const mode of ['center', 'cover', 'blur_pad'] as const) {
+    assert.doesNotThrow(() => {
+      updateRenderSurfaceBase(surface as any, mockSrc, 1280, 720, mode, false);
+      updateRenderSurfaceBase(surface as any, mockSrc, 1280, 720, mode, true);
+    });
+  }
+
+  // Gradient should be created at most once and cached on surface.backdropGrad
+  assert.equal(radialCalls, 1);
+  // blur_pad resets filter back to 'none' after blurring
+  assert.equal(filterValues[filterValues.length - 1], 'none');
+});
+
+test('analyzeAudioSamples produces bounded 60fps Mel spectrum and bass envelopes', () => {
+  const track = generateDemoBassTrack(4, 44100);
+  const res = analyzeAudioSamples(track, 44100, 60, 64);
+
+  assert.equal(res.fps, 60);
+  assert.equal(res.totalFrames, 240);
+  assert.equal(res.melSpec.length, 64);
+  for (let b = 0; b < 64; b++) {
+    assert.equal(res.melSpec[b].length, 240);
+    for (let f = 0; f < 240; f++) {
+      const v = res.melSpec[b][f];
+      assert.ok(v >= 0 && v <= 1, `60fps Mel value out of range: ${v}`);
+    }
   }
 });

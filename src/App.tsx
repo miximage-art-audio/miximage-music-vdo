@@ -441,6 +441,8 @@ function StudioWorkspace() {
     return () => clearTimeout(timer);
   }, [audioSamples, audioSampleRate, fps]);
 
+  const specColRef = useRef<Float32Array>(new Float32Array(64));
+
   // 6. Render a single frame for a given playback time
   const drawFrameAtTime = useCallback(
     (timeSec: number) => {
@@ -463,7 +465,7 @@ function StudioWorkspace() {
       } = paramsRef.current;
       if (!canvas || !surface || !dsp) return { bassVal: 0, onsetFlux: 0 };
 
-      const ctx = canvas.getContext('2d');
+      const ctx = canvas.getContext('2d', { alpha: false }) ?? canvas.getContext('2d');
       if (!ctx) return { bassVal: 0, onsetFlux: 0 };
 
       if (activeMedia === 'video' && vidEl) {
@@ -487,7 +489,7 @@ function StudioWorkspace() {
             if (!vidEl.seeking && Math.abs(vidEl.currentTime - videoTime) > 0.22) {
               vidEl.currentTime = videoTime;
             }
-            updateRenderSurfaceBase(surface, vidEl, vW, vH, activeFit);
+            updateRenderSurfaceBase(surface, vidEl, vW, vH, activeFit, true);
           } else {
             if (!vidEl.paused) {
               vidEl.pause();
@@ -509,7 +511,8 @@ function StudioWorkspace() {
                   cachedBmp,
                   cachedBmp.width,
                   cachedBmp.height,
-                  activeFit
+                  activeFit,
+                  true
                 );
                 drewFromCache = true;
               }
@@ -518,7 +521,7 @@ function StudioWorkspace() {
               if (!vidEl.seeking && Math.abs(vidEl.currentTime - videoTime) > 0.035) {
                 vidEl.currentTime = videoTime;
               }
-              updateRenderSurfaceBase(surface, vidEl, vW, vH, activeFit);
+              updateRenderSurfaceBase(surface, vidEl, vW, vH, activeFit, true);
             }
           }
         } else {
@@ -528,7 +531,7 @@ function StudioWorkspace() {
           if (!vidEl.seeking && Math.abs(vidEl.currentTime - videoTime) > 0.025) {
             vidEl.currentTime = videoTime;
           }
-          updateRenderSurfaceBase(surface, vidEl, vW, vH, activeFit);
+          updateRenderSurfaceBase(surface, vidEl, vW, vH, activeFit, true);
         }
       }
 
@@ -536,7 +539,7 @@ function StudioWorkspace() {
       const audioTime = isDemoAudio
         ? songPos % (dsp.durationSec || 16)
         : Math.min(songPos, dsp.durationSec);
-      const specCol = new Float32Array(64);
+      const specCol = specColRef.current;
       const { bassVal, onsetFlux, exactFrame } = sampleDspAtTime(dsp, audioTime, specCol);
 
       renderStudioFrame(
@@ -1088,12 +1091,24 @@ function StudioWorkspace() {
     [ratio, style, theme, bassIntensity, fitMode, fps, waveformLayout]
   );
 
+  const handleOpenRenderModal = useCallback(() => {
+    if (playStateRef.current.isPlaying) {
+      stopAudioSource();
+      if (loadedVideo && !loadedVideo.paused) {
+        loadedVideo.pause();
+      }
+      playStateRef.current.isPlaying = false;
+      setIsPlaying(false);
+    }
+    setIsRenderModalOpen(true);
+  }, [loadedVideo, stopAudioSource]);
+
   return (
     <div className="min-h-screen lg:h-screen lg:overflow-hidden metal-canvas-bg text-[#11161E] flex flex-col">
       <TopBar
         activeTab={activeTab}
         onSelectTab={setActiveTab}
-        onOpenRenderModal={() => setIsRenderModalOpen(true)}
+        onOpenRenderModal={handleOpenRenderModal}
         isRendering={false}
         canRender={
           !isAnalyzing &&

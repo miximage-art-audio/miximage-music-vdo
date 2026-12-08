@@ -124,6 +124,17 @@ function buildMelFilterbank(
       weights.push(1.0);
     }
 
+    // Pre-normalize filter weights once so the per-frame loop avoids summing & dividing
+    let weightSum = 0;
+    for (let i = 0; i < weights.length; i++) {
+      weightSum += weights[i];
+    }
+    if (weightSum > 0) {
+      for (let i = 0; i < weights.length; i++) {
+        weights[i] /= weightSum;
+      }
+    }
+
     filters.push({ indices, weights });
   }
 
@@ -197,12 +208,17 @@ export function analyzeAudioSamples(
   }
 
   const melFilters = buildMelFilterbank(sampleRate, nFft, nBars, 30, 12000);
+  // Precompute perceptual frequency tilt (+4.5 dB/octave equivalent) once per band
+  const freqTilts = new Float64Array(nBars);
+  for (let m = 0; m < nBars; m++) {
+    freqTilts[m] = 1.0 + Math.pow(m / Math.max(1, nBars - 1), 1.15) * 8.5;
+  }
+
   const bassRaw = new Float32Array(totalFrames);
   const melPower: Float32Array[] = Array.from({ length: nBars }, () => new Float32Array(totalFrames));
 
   const re = new Float64Array(nFft);
   const im = new Float64Array(nFft);
-  const mag = new Float64Array(nBins);
   const power = new Float64Array(nBins);
 
   let maxBassRaw = 0;
@@ -222,36 +238,28 @@ export function analyzeAudioSamples(
     fftRadix2(re, im);
 
     for (let k = 0; k < nBins; k++) {
-      const p = re[k] * re[k] + im[k] * im[k];
-      power[k] = p;
-      mag[k] = Math.sqrt(p);
+      power[k] = re[k] * re[k] + im[k] * im[k];
     }
 
-    // Extract 20Hz - 150Hz mean magnitude
+    // Extract 20Hz - 150Hz mean magnitude (sqrt only on bass bins instead of all 1025 bins)
     let bassSum = 0;
     for (let i = 0; i < bassBinIndices.length; i++) {
-      bassSum += mag[bassBinIndices[i]];
+      bassSum += Math.sqrt(power[bassBinIndices[i]]);
     }
     const bassMean = bassBinIndices.length > 0 ? bassSum / bassBinIndices.length : 0;
     bassRaw[f] = bassMean;
     if (bassMean > maxBassRaw) maxBassRaw = bassMean;
 
-    // Extract 64 Mel bands (normalized by filter weight sum + perceptual frequency balance)
+    // Extract 64 Mel bands using pre-normalized weights and precomputed tilt
     for (let m = 0; m < nBars; m++) {
       const filter = melFilters[m];
+      const fIdx = filter.indices;
+      const fW = filter.weights;
       let bandEnergy = 0;
-      let weightSum = 0;
-      for (let idx = 0; idx < filter.indices.length; idx++) {
-        const w = filter.weights[idx];
-        bandEnergy += power[filter.indices[idx]] * w;
-        weightSum += w;
+      for (let idx = 0; idx < fIdx.length; idx++) {
+        bandEnergy += power[fIdx[idx]] * fW[idx];
       }
-      if (weightSum > 0) {
-        bandEnergy /= weightSum;
-      }
-      // Perceptual frequency tilt (+4.5 dB/octave equivalent) so mid/vocal/snare/high bands balance naturally with low bands
-      const freqTilt = 1.0 + Math.pow(m / Math.max(1, nBars - 1), 1.15) * 8.5;
-      const weightedEnergy = bandEnergy * freqTilt;
+      const weightedEnergy = bandEnergy * freqTilts[m];
       melPower[m][f] = weightedEnergy;
       if (weightedEnergy > maxMelPower) maxMelPower = weightedEnergy;
     }
